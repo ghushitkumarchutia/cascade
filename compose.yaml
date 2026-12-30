@@ -1,0 +1,44 @@
+services:
+  db:
+    image: postgres:17.12-bookworm@sha256:b05ed042e6779f57c6a9b67eb475035c254a7ac8b6dfb1280491aa5bd83da3b8
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      DEV_DB_PASSWORD: ${DEV_DB_PASSWORD:?Set DEV_DB_PASSWORD in .env}
+      TEST_DB_PASSWORD: ${TEST_DB_PASSWORD:?Set TEST_DB_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    configs:
+      - source: local_databases
+        target: /docker-entrypoint-initdb.d/01-databases.sql
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "pg_isready",
+          "-h",
+          "127.0.0.1",
+          "-U",
+          "postgres",
+          "-d",
+          "postgres",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  postgres_data:
+
+configs:
+  local_databases:
+    content: |
+      \getenv dev_password DEV_DB_PASSWORD
+      \getenv test_password TEST_DB_PASSWORD
+      CREATE ROLE cascade_dev LOGIN PASSWORD :'dev_password';
+      CREATE ROLE cascade_test LOGIN PASSWORD :'test_password';
+      CREATE DATABASE cascade_dev OWNER cascade_dev;
+      CREATE DATABASE cascade_test OWNER cascade_test;
+      REVOKE CONNECT ON DATABASE cascade_dev, cascade_test FROM PUBLIC;
