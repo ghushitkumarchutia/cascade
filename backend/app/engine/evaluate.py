@@ -1,7 +1,7 @@
-from collections import Counter, abc, defaultdict, deque
+from collections import abc, defaultdict, deque
 from datetime import datetime
 
-from app.engine.groups import membership_paths
+from app.engine.groups import membership_index, membership_paths
 from app.engine.types import (
     Access,
     Evaluation,
@@ -9,7 +9,6 @@ from app.engine.types import (
     Grant,
     Item,
     ItemKey,
-    Membership,
     Path,
     Principal,
     PrincipalKey,
@@ -21,46 +20,12 @@ from app.engine.types import (
 type _Resolved = dict[tuple[Grant, PrincipalKey], tuple[Path, ...]]
 
 
-def _group_index(
-    snapshot: Snapshot, people: dict[PrincipalKey, Principal]
-) -> tuple[dict[PrincipalKey, tuple[Membership, ...]], tuple[Gap, ...]]:
-    directory_ids = Counter(p.directory_key for p in people.values() if p.directory_key)
-
-    def identified(key: PrincipalKey | None, kind: str) -> bool:
-        person = people.get(key)
-        return (
-            person is not None
-            and person.kind == kind
-            and directory_ids[person.directory_key] == 1
-        )
-
-    members = defaultdict(list)
-    gaps = [gap for gap in snapshot.gaps if gap.group_key is not None]
-    edges = sorted(
-        set(snapshot.memberships),
-        key=lambda e: (e.group_key, e.member_kind, e.member_key or "", e.status),
-    )
-    for person in people.values():
-        if person.kind == "group" and not identified(person.key, "group"):
-            gaps.append(Gap("ambiguous_identity", group_key=person.key))
-    for edge in edges:
-        if edge.status == "blocked":
-            continue
-        if edge.status == "active" and not (
-            identified(edge.group_key, "group")
-            and identified(edge.member_key, edge.member_kind)
-        ):
-            gaps.append(Gap("ambiguous_identity", group_key=edge.group_key))
-            continue
-        members[edge.group_key].append(edge)
-    return {key: tuple(edges) for key, edges in members.items()}, tuple(gaps)
-
-
 def _audience(grant: Grant, principal: Principal, subject: Principal) -> str | None:
     if principal.kind == "domain":
-        if not principal.domain or not subject.domain:
+        member = subject.matches_domain(principal)
+        if member is None:
             return "unknown_domain"
-        if principal.domain != subject.domain:
+        if not member:
             return "outside_domain"
     if grant.discoverable is not True or grant.requires_key is not False:
         return "unknown_link_or_key"
@@ -68,11 +33,12 @@ def _audience(grant: Grant, principal: Principal, subject: Principal) -> str | N
 
 
 def _resolve(
-    snapshot: Snapshot, subjects: tuple[PrincipalKey, ...], grants: tuple[Grant, ...]
+    snapshot: Snapshot,
+    people: dict[PrincipalKey, Principal],
+    subjects: tuple[PrincipalKey, ...],
+    grants: tuple[Grant, ...],
 ) -> _Resolved:
-    people = {p.key: p for p in snapshot.principals}
-    permissions = Counter(p.permission_key for p in people.values() if p.permission_key)
-    members, group_gaps = _group_index(snapshot, people)
+    members, group_gaps = membership_index(snapshot, people)
     groups = {}
     paths: _Resolved = {}
     for grant in grants:
@@ -93,11 +59,7 @@ def _resolve(
                     gaps.append(Gap(reason, grant.item_key, subject_key=key))
                 else:
                     chains = ((),)
-            elif (
-                not principal.permission_key
-                or permissions[principal.permission_key] != 1
-                or principal.permission_key != grant.permission_key
-            ):
+            elif not principal.matches_grant(grant):
                 gaps.append(Gap("ambiguous_identity", grant.item_key, subject_key=key))
             elif principal.kind == "user":
                 if principal.key != key:
@@ -190,27 +152,45 @@ def _walk(
     grants: tuple[Grant, ...],
     resolved: _Resolved,
     subjects: tuple[PrincipalKey, ...],
+    people: dict[PrincipalKey, Principal],
 ) -> abc.Iterator[tuple[Item, list[Path], list[Path], tuple[Gap, ...]]]:
     items = {item.key: item for item in snapshot.items}
     by_item = defaultdict(list)
     coverage = defaultdict(list)
+    slots = {}
+    conflicts = set()
     for grant in grants:
         by_item[grant.item_key].append(grant)
+        if grant.inherited is False:
+            slot = (
+                grant.item_key,
+                grant.permission_key,
+                grant.detail_index,
+                grant.source_kind,
+                grant.view,
+            )
+            prior = slots.setdefault(slot, grant)
+            if prior.effective_role != grant.effective_role:
+                conflicts.update((prior, grant))
     for gap in snapshot.gaps:
         if gap.group_key is None:
             coverage[gap.item_key].append(gap)
 
     contexts = {}
+    replaced = defaultdict(set)
+    for previous in snapshot._superseded:
+        replaced[previous.item_key].add(_detail(previous, previous.item_key))
     for item, missing in _parent_first(items):
-        incoming, blocked, parent_gaps = ((), (), ())
+        incoming, blocked, parent_gaps, retired = ((), (), (), set())
         if not missing and item.kind != "drive":
-            incoming, blocked, parent_gaps = contexts[item.parent_key]
+            incoming, blocked, parent_gaps, retired = contexts[item.parent_key]
         gaps = [*parent_gaps, *missing, *coverage[item.key]]
         if not item.inspected:
             gaps.append(Gap("uninspected", item.key))
 
         # Reconcile observations even when a higher boundary already blocked the source.
         details = {_detail(p.grant, p.grant.item_key) for p in (*incoming, *blocked)}
+        details.update(retired)
         active = []
         stopped = list(blocked)
         for path in incoming:
@@ -234,12 +214,26 @@ def _walk(
                 and (row.source_kind != "drive" or item.kind == "drive")
             )
             if direct or row.view == "metadata":
-                active.append(_source_path(item, row))
+                if row in conflicts:
+                    active.append(
+                        Path(row, gaps=(Gap("conflicting_detail", item.key),))
+                    )
+                else:
+                    active.append(_source_path(item, row))
             elif (
                 row.inherited is not True or _detail(row, row.origin_key) not in details
             ):
-                if not subjects:
+                # Unmatched public or published rows still affect exposure-only rules.
+                owner = people.get(row.principal_key)
+                if (
+                    not subjects
+                    or row.view == "published"
+                    or not owner
+                    or owner.kind in ("anyone", "domain")
+                ):
                     gaps.append(Gap("unreconciled_detail", item.key))
+                elif owner.kind == "group" or owner.affiliation != "internal":
+                    gaps.append(Gap("unreconciled_detail", item.key, ceiling=Role.NONE))
                 for key in subjects:
                     if resolved.get((row, key)):
                         gaps.append(
@@ -256,6 +250,7 @@ def _walk(
             tuple(p for p in active if p.grant.view not in ("metadata", "published")),
             tuple(stopped),
             tuple(gaps),
+            retired | replaced[item.key],
         )
         if item.in_scope:
             yield item, active, stopped, (*coverage[None], *gaps)
@@ -334,7 +329,14 @@ def _current_grants(snapshot: Snapshot, at: datetime) -> tuple[Grant, ...]:
         if grant.inherited and _detail(grant, grant.origin_key) in expired:
             continue
         grants.append(grant)
-    grants.sort(key=lambda g: (g.item_key, g.permission_key, g.detail_index))
+    grants.sort(
+        key=lambda g: (
+            g.item_key,
+            g.permission_key,
+            g.detail_index,
+            g.effective_role or Role.NONE,
+        )
+    )
     return tuple(grants)
 
 
@@ -345,22 +347,39 @@ def evaluate(
     require_utc(at)
     keys = tuple(sorted(set(subjects)))
     grants = _current_grants(snapshot, at)
-    users = {p.key for p in snapshot.principals if p.kind == "user"}
+    people = snapshot.identities()
+    users = {p.key for p in people.values() if p.kind == "user"}
     missing = tuple(
         Gap("unknown_subject", subject_key=k) for k in keys if k not in users
     )
-    resolved = _resolve(snapshot, tuple(k for k in keys if k in users), grants)
+    resolved = _resolve(snapshot, people, tuple(k for k in keys if k in users), grants)
     rows = []
     exposures = []
+    possible = []
     gaps = [*snapshot.gaps, *missing]
-    for item, active, blocked, coverage in _walk(snapshot, grants, resolved, keys):
+    for item, active, blocked, coverage in _walk(
+        snapshot, grants, resolved, keys, people
+    ):
         gaps.extend(coverage)
+        if any(
+            g.item_key not in (None, item.key) and g.subject_key is None
+            for g in coverage
+        ):
+            gaps.append(Gap("incomplete_ancestor", item.key))
         gaps.extend(gap for path in active for gap in path.gaps)
         exposures.extend((item.key, path.grant) for path in active)
+        possible.extend((item.key, path.grant) for path in active if path.gaps)
         for key in keys:
             paths = _individual_paths(active, key, resolved)
             stopped = _individual_paths(blocked, key, resolved)
             row = _access(item, key, paths, stopped, (*coverage, *missing))
             rows.append(row)
             gaps.extend(row.gaps)
-    return Evaluation(at, tuple(rows), tuple(exposures), tuple(dict.fromkeys(gaps)))
+    return Evaluation(
+        at,
+        tuple(rows),
+        tuple(exposures),
+        tuple(dict.fromkeys(gaps)),
+        possible_exposures=tuple(possible),
+        _facts=snapshot,
+    )

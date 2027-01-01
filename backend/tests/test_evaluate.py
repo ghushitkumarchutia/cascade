@@ -422,3 +422,29 @@ def test_engine_import_boundary():
                     "today",
                     "utcnow",
                 }
+
+
+def test_conflicting_identity_is_unresolved_in_either_order(lab, at):
+    person = next(p for p in lab.principals if p.key == "arun")
+    alias = replace(person, permission_key="other")
+    for people in ((*lab.principals, alias), (alias, *lab.principals)):
+        facts = replace(lab, principals=people)
+        result = evaluate(facts, ("arun",), at).for_pair("arun", "consent")
+        assert result.gaps and result.lower_rank == Role.NONE
+        assert result.upper_rank >= Role.VIEWER
+
+
+def test_contradictory_roles_for_one_detail_are_not_independent_grants(lab, at):
+    direct = next(g for g in lab.grants if g.principal_key == "arun")
+    edit = replace(direct, role=Role.CONTRIBUTOR)
+    facts = replace(lab, grants=(direct, edit))
+    result = evaluate(facts, ("arun",), at)
+    assert result == evaluate(replace(facts, grants=(edit, direct)), ("arun",), at)
+    row = result.for_pair("arun", "consent")
+    assert (row.lower_rank, row.upper_rank) == (Role.NONE, Role.CONTRIBUTOR)
+    assert {g.reason for g in row.gaps} == {"conflicting_detail"}
+
+    separate = replace(edit, detail_index=1)
+    facts = replace(lab, grants=(direct, separate))
+    row = evaluate(facts, ("arun",), at).for_pair("arun", "consent")
+    assert row.lower_rank == Role.CONTRIBUTOR and len(row.paths) == 2

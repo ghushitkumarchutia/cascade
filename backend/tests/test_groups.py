@@ -88,3 +88,31 @@ def test_bounded_search_reports_incomplete_coverage(lab):
     paths, gaps = membership_paths("alumni", "sam", _index(lab), edge_limit=1)
     assert not paths
     assert gaps == (Gap("membership_limit", group_key="class-2025", subject_key="sam"),)
+
+
+def test_roster_reports_nested_groups_even_without_a_visible_user(lab):
+    nested = next(e for e in lab.memberships if e.member_kind == "group")
+    hidden = Membership(nested.member_key, None, "unknown", "hidden")
+    facts = replace(lab, memberships=(nested, hidden))
+    witnesses, gaps = membership_paths(nested.group_key, None, _index(facts))
+    assert witnesses == ((nested,),)
+    assert gaps == (Gap("hidden", group_key=nested.member_key),)
+
+
+def test_opposite_directory_states_do_not_outvote_a_separate_proof(lab):
+    active = next(m for m in lab.memberships if m.member_key == "arun")
+    blocked = replace(active, status="blocked")
+    nested = Membership(active.group_key, "alumni", "group")
+    other = Membership("alumni", active.member_key, "user")
+    for facts in ((active, blocked), (blocked, active)):
+        index = _index(replace(lab, memberships=facts))
+        paths, gaps = membership_paths(active.group_key, active.member_key, index)
+        assert not paths
+        assert gaps == (
+            Gap("ambiguous", group_key=active.group_key, subject_key=active.member_key),
+        )
+        via_other = _index(replace(lab, memberships=(*facts, nested, other)))
+        paths, warnings = membership_paths(
+            active.group_key, active.member_key, via_other
+        )
+        assert paths == ((other, nested),) and warnings == gaps

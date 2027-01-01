@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import IntEnum
 from typing import Literal, NewType
@@ -46,6 +46,16 @@ class Principal:
     directory_key: DirectoryKey | None = None
     domain: str | None = None
 
+    def matches_grant(self, grant: Grant) -> bool:
+        if self.kind in ("anyone", "domain"):
+            return True
+        return bool(self.permission_key) and self.permission_key == grant.permission_key
+
+    def matches_domain(self, audience: Principal) -> bool | None:
+        if not self.domain or not audience.domain:
+            return None
+        return self.domain.casefold() == audience.domain.casefold()
+
 
 @dataclass(frozen=True, slots=True)
 class Grant:
@@ -82,6 +92,20 @@ class Membership:
     status: Literal["active", "blocked", "hidden", "ambiguous", "deleted"] = "active"
 
 
+def visible_memberships(edges: tuple[Membership, ...]) -> tuple[Membership, ...]:
+    """Contradictory states of one directory edge cannot prove membership."""
+    blocked = {(m.group_key, m.member_key) for m in edges if m.status == "blocked"}
+    if not blocked:
+        return edges
+    return tuple(
+        replace(m, status="ambiguous")
+        if m.status == "active" and (m.group_key, m.member_key) in blocked
+        else m
+        for m in edges
+        if m.status != "blocked"
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class Gap:
     reason: str
@@ -100,8 +124,44 @@ class Snapshot:
     memberships: tuple[Membership, ...] = ()
     gaps: tuple[Gap, ...] = ()
 
+    # Projections keep the exact old origins for reconciling untouched child observations.
+    _superseded: tuple[Grant, ...] = field(default=(), repr=False, kw_only=True)
+
     def __post_init__(self) -> None:
         require_utc(self.observed_at)
+
+    def identities(self) -> dict[PrincipalKey, Principal]:
+        """Never select one of several conflicting identities by input order."""
+        people = {}
+        ambiguous = set()
+        permissions = {}
+        directories = {}
+        for person in self.principals:
+            for index, reference in (
+                (permissions, person.permission_key),
+                (directories, person.directory_key),
+            ):
+                if reference and index.setdefault(reference, person.key) != person.key:
+                    index[reference] = None
+            prior = people.setdefault(person.key, person)
+            if prior != person and replace(person, label=prior.label) != prior:
+                ambiguous.add(person.key)
+        for grant in self.grants:
+            if (
+                grant.permission_key in permissions
+                and permissions[grant.permission_key] != grant.principal_key
+            ):
+                permissions[grant.permission_key] = None
+        for key in ambiguous:
+            del people[key]
+        # A disputed ID in one API does not invalidate the other API's evidence.
+        for key, person in people.items():
+            if permissions.get(person.permission_key) != key and person.permission_key:
+                person = replace(person, permission_key=None)
+            if directories.get(person.directory_key) != key and person.directory_key:
+                person = replace(person, directory_key=None)
+            people[key] = person
+        return people
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +199,19 @@ class Evaluation:
     exposures: tuple[tuple[ItemKey, Grant], ...]
     gaps: tuple[Gap, ...]
 
+    possible_exposures: tuple[tuple[ItemKey, Grant], ...] = ()
+    # Internal references bind decisions to their inputs without copying the evidence.
+    _facts: Snapshot | None = field(
+        default=None, repr=False, compare=False, kw_only=True
+    )
+
+    def __post_init__(self) -> None:
+        require_utc(self.at)
+
+    def require_facts(self, snapshot: Snapshot) -> None:
+        if self._facts is not snapshot and self._facts != snapshot:
+            raise ValueError("Evaluation belongs to a different observation")
+
     def for_pair(self, subject_key: PrincipalKey, item_key: ItemKey) -> Access:
         for row in self.access:
             if row.subject_key == subject_key and row.item_key == item_key:
@@ -146,7 +219,7 @@ class Evaluation:
         raise KeyError((subject_key, item_key))
 
 
-ENGINE_VERSION = "0.1.0"
+ENGINE_VERSION = "0.1.1"
 
 type Verdict = Literal["passed", "unresolved", "failed"]
 type Policy = Literal["passed", "unresolved", "failed", "unevaluated"]
@@ -233,6 +306,9 @@ class RuleResult:
     gaps: tuple[Gap, ...] = ()
     rules: tuple[Rule, ...] = ()
     root_key: ItemKey | None = None
+    _evidence: Evaluation | None = field(
+        default=None, repr=False, compare=False, kw_only=True
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,10 +386,30 @@ class VerificationResult:
     @property
     def verified(self) -> bool:
         return (
-            self.agreement == "match"
+            bool(self.policy.outcomes)
+            and all(status == "passed" for _, status in self.policy.outcomes)
+            and self.agreement == "match"
             and self.policy.status == "passed"
             and self.coverage == "complete"
         )
+
+
+def scope_gaps(
+    snapshot: Snapshot, root_key: ItemKey, evaluation: Evaluation
+) -> tuple[Gap, ...]:
+    """Don't silently discard a detached branch when checking a whole subtree."""
+    items = {i.key: i for i in snapshot.items}
+    root = items.get(root_key)
+    if not root or not root.in_scope:
+        return (Gap("missing_scope", root_key),)
+    return tuple(
+        g
+        for g in evaluation.gaps
+        if g.reason in ("missing_parent", "parent_cycle")
+        and (item := items.get(g.item_key)) is not None
+        and item.in_scope
+        and item.drive_key == root.drive_key
+    )
 
 
 def scope_keys(snapshot: Snapshot, root_key: ItemKey) -> tuple[ItemKey, ...]:
