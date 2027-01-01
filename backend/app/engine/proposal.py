@@ -43,6 +43,7 @@ def apply_proposal(snapshot: Snapshot, proposal: Proposal) -> Snapshot:
         raise ValueError("Expected a limited-access flag")
 
     root_grants = {}
+    identities = snapshot.identities()
     for grant in snapshot.grants:
         if grant.item_key == root.key:
             root_grants.setdefault(grant.principal_key, []).append(grant)
@@ -70,7 +71,9 @@ def apply_proposal(snapshot: Snapshot, proposal: Proposal) -> Snapshot:
         seen.add(target.key)
         details = root_grants.get(target.key, ())
         candidates = {g for g in details if g.inherited is not True}
-        if any(g.permission_key != target.permission_key for g in details):
+        if identities.get(target.key) != target or any(
+            g.permission_key != target.permission_key for g in details
+        ):
             raise ValueError("The target identity conflicts with recorded grants")
         if change.action == "add":
             if (
@@ -131,4 +134,17 @@ def apply_proposal(snapshot: Snapshot, proposal: Proposal) -> Snapshot:
         for grant in snapshot.grants
         if (current := edits.get(grant, grant)) is not None
     )
-    return replace(snapshot, items=items, grants=(*kept, *additions))
+    references = {
+        g.permission_key
+        for g in snapshot.grants
+        if g.inherited is True and g.origin_key == root.key
+    }
+    retired = tuple(
+        g for g in edits if edits[g] != g and g.permission_key in references
+    )
+    return replace(
+        snapshot,
+        items=items,
+        grants=(*kept, *additions),
+        _superseded=(*snapshot._superseded, *retired),
+    )

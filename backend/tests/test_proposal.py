@@ -198,3 +198,32 @@ def test_root_grants_cannot_be_referenced_by_an_inconsistent_identity(lab):
                     "records", changes=(GrantChange("add", "alumni", Role.VIEWER),)
                 ),
             )
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        (GrantChange("remove", "bea"), Role.NONE),
+        (GrantChange("change", "bea", Role.VIEWER), Role.VIEWER),
+    ],
+)
+def test_root_edit_reconciles_old_child_details_without_editing_them(
+    lab, at, change, expected
+):
+    direct = Grant("records", "bea", "perm-103", Role.CONTRIBUTOR)
+    detail = replace(direct, item_key="consent", inherited=True, origin_key="records")
+    facts = replace(lab, grants=(direct, detail))
+    draft = apply_proposal(facts, Proposal("records", changes=(change,)))
+    assert facts.grants == (direct, detail) and detail in draft.grants
+    replay = evaluate(draft, ("bea",), at)
+    for key in ("records", "consent", "notes"):
+        row = replay.for_pair("bea", key)
+        assert row.lower_rank == row.upper_rank == expected
+        assert not row.gaps
+
+
+def test_add_rejects_an_id_already_bound_to_a_different_root_grant(lab, proposal):
+    existing = Grant("records", "sam", "perm-103", Role.VIEWER)
+    facts = replace(lab, grants=(*lab.grants, existing))
+    with pytest.raises(ValueError):
+        apply_proposal(facts, proposal)
