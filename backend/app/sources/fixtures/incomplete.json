@@ -1,0 +1,185 @@
+{
+  "observed_at": "2026-12-01T10:15:00Z",
+  "items": [
+    {
+      "key": "lab",
+      "drive_key": "lab",
+      "parent_key": null,
+      "kind": "drive",
+      "label": "Lab",
+      "in_scope": false
+    },
+    {
+      "key": "department",
+      "drive_key": "lab",
+      "parent_key": "lab",
+      "kind": "folder",
+      "label": "Department",
+      "in_scope": false
+    },
+    {
+      "key": "records",
+      "drive_key": "lab",
+      "parent_key": "department",
+      "kind": "folder",
+      "label": "Participant Records",
+      "limited": true
+    },
+    {
+      "key": "consent",
+      "drive_key": "lab",
+      "parent_key": "records",
+      "kind": "file",
+      "label": "Consent.xlsx"
+    },
+    {
+      "key": "notes",
+      "drive_key": "lab",
+      "parent_key": "records",
+      "kind": "file",
+      "label": "Notes.docx"
+    },
+    {
+      "key": "training",
+      "drive_key": "lab",
+      "parent_key": "department",
+      "kind": "folder",
+      "label": "Training Materials",
+      "limited": true
+    },
+    {
+      "key": "guide",
+      "drive_key": "lab",
+      "parent_key": "training",
+      "kind": "file",
+      "label": "Lab Handbook.docx"
+    }
+  ],
+  "principals": [
+    {
+      "key": "mina",
+      "kind": "user",
+      "label": "Mina",
+      "affiliation": "internal",
+      "permission_key": "perm-101",
+      "directory_key": "member-11"
+    },
+    {
+      "key": "arun",
+      "kind": "user",
+      "label": "Arun",
+      "affiliation": "internal",
+      "permission_key": "perm-102",
+      "directory_key": "member-12"
+    },
+    {
+      "key": "bea",
+      "kind": "user",
+      "label": "Bea",
+      "affiliation": "internal",
+      "permission_key": "perm-103",
+      "directory_key": "member-13"
+    },
+    {
+      "key": "sam",
+      "kind": "user",
+      "label": "Sam",
+      "affiliation": "internal",
+      "permission_key": "perm-104",
+      "directory_key": "member-14"
+    },
+    {
+      "key": "team",
+      "kind": "group",
+      "label": "Lab Team",
+      "affiliation": "internal",
+      "permission_key": "perm-201",
+      "directory_key": "group-21"
+    },
+    {
+      "key": "alumni",
+      "kind": "group",
+      "label": "Alumni",
+      "affiliation": "internal",
+      "permission_key": "perm-202",
+      "directory_key": "group-22"
+    },
+    {
+      "key": "class-2025",
+      "kind": "group",
+      "label": "Class of 2025",
+      "affiliation": "internal",
+      "directory_key": "group-23"
+    }
+  ],
+  "grants": [
+    {
+      "item_key": "lab",
+      "principal_key": "mina",
+      "permission_key": "perm-101",
+      "source_kind": "drive",
+      "role": 5
+    },
+    {
+      "item_key": "department",
+      "principal_key": "team",
+      "permission_key": "perm-201",
+      "source_kind": "item",
+      "role": 3
+    },
+    {
+      "item_key": "records",
+      "principal_key": "bea",
+      "permission_key": "perm-103",
+      "role": 3
+    },
+    {
+      "item_key": "consent",
+      "principal_key": "bea",
+      "permission_key": "perm-103",
+      "role": 3,
+      "origin_key": "records",
+      "inherited": true
+    },
+    {
+      "item_key": "consent",
+      "principal_key": "arun",
+      "permission_key": "perm-102",
+      "role": 1
+    },
+    {
+      "item_key": "notes",
+      "principal_key": "bea",
+      "permission_key": "perm-103",
+      "role": 3,
+      "origin_key": "records",
+      "inherited": true
+    },
+    {
+      "item_key": "notes",
+      "principal_key": "alumni",
+      "permission_key": "perm-202",
+      "role": 1
+    },
+    {
+      "item_key": "training",
+      "principal_key": "bea",
+      "permission_key": "perm-103",
+      "role": 3
+    },
+    {
+      "item_key": "guide",
+      "principal_key": "bea",
+      "permission_key": "perm-103",
+      "role": 3,
+      "inherited": true,
+      "origin_key": "training"
+    }
+  ],
+  "memberships": [
+    { "group_key": "team", "member_key": "arun", "member_kind": "user" },
+    { "group_key": "team", "member_key": "bea", "member_kind": "user" },
+    { "group_key": "class-2025", "member_key": "sam", "member_kind": "user" }
+  ],
+  "gaps": [{ "reason": "directory_denied", "group_key": "alumni" }]
+}
