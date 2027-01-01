@@ -15,7 +15,9 @@ from app.engine.types import (
     RuleResult,
     Snapshot,
     VerificationResult,
+    scope_gaps,
     scope_keys,
+    visible_memberships,
 )
 
 
@@ -76,19 +78,28 @@ def _audience(grant: Grant, people: dict[PrincipalKey, Principal]):
         grant.requires_key,
         grant.deleted,
         grant.evidence,
-        (person.kind, person.domain, person.affiliation) if person else None,
+        (
+            person.kind,
+            person.domain.casefold() if person.domain else None,
+            person.affiliation,
+        )
+        if person
+        else None,
     )
 
 
 def _index(snapshot: Snapshot, result: Evaluation, keys: set[ItemKey]):
-    people = {p.key: p for p in snapshot.principals}
+    people = snapshot.identities()
     items = {item.key: item for item in snapshot.items}
     pairs = {(a.subject_key, a.item_key): a for a in result.access}
     sources = defaultdict(list)
+    coverage = defaultdict(list)
     for key, grant in result.exposures:
         if key in keys:
             sources[key].append(grant)
-    coverage = defaultdict(list)
+            owner = people.get(grant.principal_key)
+            if not owner or not owner.matches_grant(grant):
+                coverage[key].append(Gap("ambiguous_identity", key))
     for gap in result.gaps:
         if gap.group_key is None and gap.subject_key is None:
             coverage[gap.item_key].append(gap)
@@ -104,6 +115,8 @@ def compare(
     subjects: tuple[PrincipalKey, ...] | None = None,
 ) -> tuple[PairChange, ...]:
     """Align by stable keys. Labels and provider ordering have no decision weight."""
+    baseline.require_facts(before)
+    current.require_facts(after)
     old = set(scope_keys(before, root_key))
     new = set(scope_keys(after, root_key))
     people, items, prior, grants, coverage = _index(before, baseline, old)
@@ -112,6 +125,13 @@ def compare(
         set(subjects) if subjects is not None else {key for key, _ in (*prior, *later)}
     )
     common = old & new
+    uncertain = defaultdict(set)
+    for key, grant in (*baseline.possible_exposures, *current.possible_exposures):
+        uncertain[key].add(_origin(grant))
+    detached = (
+        *scope_gaps(before, root_key, baseline),
+        *scope_gaps(after, root_key, current),
+    )
     pairs = []
     ordered = sorted(cohort) or (None,)
     for key in sorted(old | new | {root_key}):
@@ -124,6 +144,8 @@ def compare(
             *current_coverage[None],
             *current_coverage[key],
         ]
+        if key == root_key:
+            warnings.extend(detached)
         diffs = []
         if key not in seen:
             warnings.append(Gap("missing_item", key))
@@ -143,11 +165,22 @@ def compare(
         if key in common:
             if not left.inspected or not right.inspected:
                 warnings.append(Gap("uninspected", key))
-            expected = {_audience(g, people) for g in origins}
-            actual = {_audience(g, fresh) for g in observed}
-            # An unreadable ACL cannot establish that a grant was revoked.
-            if expected != actual and not warnings:
-                diffs.append("exposure")
+            # A boundary can obscure inheritance without obscuring a direct edit.
+            if all(g.reason == "unknown_boundary" for g in warnings):
+                expected = {
+                    _audience(g, people)
+                    for g in origins
+                    if _origin(g) not in uncertain[key]
+                }
+                actual = {
+                    _audience(g, fresh)
+                    for g in observed
+                    if _origin(g) not in uncertain[key]
+                }
+                if expected != actual:
+                    diffs.append("exposure")
+            if uncertain[key]:
+                warnings.append(Gap("uncertain_exposure", key))
 
         for person in ordered:
             previous = prior.get((person, key)) if key in old else None
@@ -196,11 +229,11 @@ def compare(
 
 def _roster(snapshot: Snapshot, roots: set[PrincipalKey]):
     edges = defaultdict(list)
-    for edge in snapshot.memberships:
-        if edge.status != "blocked":
-            edges[edge.group_key].append(edge)
+    for edge in visible_memberships(snapshot.memberships):
+        edges[edge.group_key].append(edge)
     groups = set()
-    roster = set()
+    roster = {}
+    people = snapshot.identities()
     gaps = []
     pending = sorted(roots)
     while pending:
@@ -208,11 +241,25 @@ def _roster(snapshot: Snapshot, roots: set[PrincipalKey]):
         if key in groups:
             continue
         groups.add(key)
+        owner = people.get(key)
+        if not owner or owner.kind != "group" or not owner.directory_key:
+            gaps.append(Gap("ambiguous_identity", group_key=key))
+            continue
         for edge in edges[key]:
             if edge.status != "active" or not edge.member_key:
                 gaps.append(Gap(edge.status, group_key=key))
             else:
-                roster.add(edge)
+                member = people.get(edge.member_key)
+                if (
+                    not member
+                    or member.kind != edge.member_kind
+                    or not member.directory_key
+                ):
+                    gaps.append(Gap("ambiguous_identity", group_key=key))
+                    continue
+                if member.affiliation == "unknown":
+                    gaps.append(Gap("unknown_affiliation", group_key=key))
+                roster[edge] = (member.directory_key, member.affiliation)
                 if edge.member_kind == "group":
                     pending.append(edge.member_key)
     gaps.extend(g for g in snapshot.gaps if g.group_key in groups)
@@ -228,6 +275,12 @@ def verification_result(
     """Combine frozen-vs-observed agreement with independently checked fresh rules."""
     if prediction.engine_version != ENGINE_VERSION:
         raise ValueError("Unsupported prediction version")
+    prediction.evaluation.require_facts(prediction.snapshot)
+    evaluation.require_facts(observed)
+    if prediction.rules and policy._evidence is not evaluation:
+        if not policy._evidence or policy._evidence != evaluation:
+            raise ValueError("Rule verdicts and access must use the same observation")
+        policy._evidence.require_facts(observed)
     if prediction.rules and (
         policy.root_key != prediction.proposal.root_key
         or set(policy.rules) != set(prediction.rules)
@@ -263,7 +316,11 @@ def verification_result(
     comparable = (old_groups & fresh_groups) - hidden
     drift = tuple(
         sorted(
-            (m for m in original ^ latest if m.group_key in comparable),
+            (
+                m
+                for m in original.keys() | latest.keys()
+                if m.group_key in comparable and original.get(m) != latest.get(m)
+            ),
             key=lambda m: (m.group_key, m.member_key, m.member_kind),
         )
     )
@@ -272,7 +329,11 @@ def verification_result(
     for row in changes:
         gaps.extend(row.gaps)
         different |= any(d != "missing_item" for d in row.differences)
-    if observed.observed_at <= prediction.snapshot.observed_at:
+    if (
+        observed.observed_at <= prediction.snapshot.observed_at
+        or observed.observed_at < prediction.evaluation.at
+        or evaluation.at < observed.observed_at
+    ):
         gaps.append(Gap("no_fresh_observation", prediction.proposal.root_key))
     if not changes:
         gaps.append(Gap("missing_scope", prediction.proposal.root_key))

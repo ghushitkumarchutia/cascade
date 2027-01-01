@@ -477,3 +477,131 @@ def test_role_changes_are_distinct_from_removing_one_of_two_paths(
     down = compare(stronger, fresh, higher, original, proposal.root_key)
     assert next(c for c in up if c.item_key == "consent").change == "upgraded"
     assert next(c for c in down if c.item_key == "consent").change == "downgraded"
+
+
+def test_saved_rule_ids_cannot_reuse_a_passing_verdict_from_another_scan(
+    lab, proposal, rules, observations, at
+):
+    saved = _predict(lab, proposal, rules, at)
+    planned = observations["planned"]
+    extra = observations["extra"]
+    actual = evaluate(planned, saved.subjects, planned.observed_at)
+    other = evaluate(extra, saved.subjects, extra.observed_at)
+    policy = check_rules(extra, other, proposal.root_key, rules)
+    assert policy.status == "passed"
+    for result in (actual, other):
+        try:
+            verification_result(saved, planned, result, policy)
+        except ValueError:
+            continue
+        raise AssertionError(
+            "Fresh facts, access, and policy must describe the same scan"
+        )
+
+
+def test_uncertain_inheritance_is_not_confirmed_acl_drift(lab, observations, at):
+    def boundary(facts, limited):
+        return Snapshot(
+            facts.observed_at,
+            tuple(
+                Item(i.key, i.drive_key, i.parent_key, i.kind, i.label, limited)
+                if i.key == "records"
+                else i
+                for i in facts.items
+            ),
+            facts.principals,
+            facts.grants,
+            facts.memberships,
+        )
+
+    unknown = boundary(lab, None)
+    saved = _predict(unknown, Proposal("records"), (Rule("public", "no_public"),), at)
+    current = observations["planned"]
+    restricted = Snapshot(
+        current.observed_at, current.items, lab.principals, lab.grants, lab.memberships
+    )
+    result = _verify(saved, restricted)
+    assert result.agreement == "inconclusive" and not result.verified
+    assert result.coverage == "incomplete"
+    assert not any("exposure" in change.differences for change in result.changes)
+
+    without_direct_grant = Snapshot(
+        restricted.observed_at,
+        restricted.items,
+        restricted.principals,
+        tuple(g for g in restricted.grants if g.principal_key != "arun"),
+        restricted.memberships,
+    )
+    drift = _verify(saved, without_direct_grant)
+    assert drift.agreement == "different" and drift.coverage == "incomplete"
+    assert "exposure" in _row(drift, "arun", "consent").differences
+
+
+def test_group_member_affiliation_change_is_observed_even_with_stable_paths(
+    lab, proposal, observations, at
+):
+    saved = _predict(lab, proposal, (Rule("staff", "no_external"),), at)
+    observed = observations["planned"]
+    people = tuple(
+        Principal(
+            p.key,
+            p.kind,
+            p.label,
+            "external",
+            p.permission_key,
+            p.directory_key,
+            p.domain,
+        )
+        if p.key == "sam"
+        else p
+        for p in observed.principals
+    )
+    fresh = Snapshot(
+        observed.observed_at,
+        observed.items,
+        people,
+        observed.grants,
+        observed.memberships,
+    )
+    report = _verify(saved, fresh)
+    assert report.policy.status == "failed" and report.agreement == "different"
+    assert {edge.member_key for edge in report.membership_changes} == {"sam"}
+    assert report.changed_pair_count == 0
+
+
+def test_verification_cannot_certify_a_disputed_directory_id_without_personal_rules(
+    lab, proposal, observations, at
+):
+    draft = apply_proposal(lab, proposal)
+    rules = (Rule("link", "no_public"),)
+    saved = Prediction("before", proposal, (), rules, draft, evaluate(draft, (), at))
+    current = observations["planned"]
+    assert _verify(saved, current).verified
+    member = next(p for p in current.principals if p.key == "sam")
+    alias = Principal("alias", "user", "Other", "internal", "new", member.directory_key)
+    partial = Snapshot(
+        current.observed_at,
+        current.items,
+        (*current.principals, alias),
+        current.grants,
+        current.memberships,
+    )
+    report = _verify(saved, partial)
+    assert report.policy.status == "passed"
+    assert report.agreement == "inconclusive" and not report.verified
+    assert not report.membership_changes
+    assert any(g.reason == "ambiguous_identity" for g in report.gaps)
+
+
+def test_evaluation_time_must_cover_the_observation_it_claims(
+    lab, proposal, observations, at
+):
+    saved = _predict(lab, proposal, (Rule("public", "no_public"),), at)
+    current = observations["planned"]
+    assert current.observed_at > at
+    early = evaluate(current, saved.subjects, at)
+    policy = check_rules(current, early, proposal.root_key, saved.rules)
+    report = verification_result(saved, current, early, policy)
+    assert report.policy.status == "passed"
+    assert report.agreement == "inconclusive" and not report.verified
+    assert any(g.reason == "no_fresh_observation" for g in report.gaps)
