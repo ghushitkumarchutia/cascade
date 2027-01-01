@@ -403,6 +403,9 @@ def test_engine_import_boundary():
             "collections",
             "datetime",
         },
+        "proposal": {"app.engine.types", "dataclasses"},
+        "rules": {"app.engine.types", "app.engine.groups", "collections"},
+        "compare": {"app.engine.types", "collections"},
         "__init__": set(),
     }
     for file in (app / "__init__.py", *(app / "engine").glob("*.py")):
