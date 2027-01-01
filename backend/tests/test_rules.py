@@ -388,3 +388,145 @@ def test_direct_group_cap_applies_even_when_all_known_members_are_hidden(lab, at
         for f in issue.findings
         if f.status == "failed"
     )
+
+
+def test_unknown_boundary_does_not_prove_public_or_group_exposure(lab, at):
+    audience = Principal("public", "anyone", "Anyone")
+    inherited = Grant("department", audience.key, "link", Role.VIEWER)
+    facts = _extra(lab, audience, inherited)
+    partial = replace(
+        facts,
+        items=tuple(
+            replace(i, limited=None) if i.key == "records" else i for i in lab.items
+        ),
+    )
+    public = Rule("public", "no_public")
+    group = Rule("group", "lose", "team", scope="root")
+    verdict = _check(partial, at, public, group)
+    assert dict(verdict.outcomes) == {"public": "unresolved", "group": "unresolved"}
+    assert verdict.gaps
+    assert _check(facts, at, public, group).status == "failed"
+
+
+def test_unmatched_exposure_is_uncertain_even_with_other_people_evaluated(lab, at):
+    audience = Principal("public", "anyone", "Anyone")
+    row = Grant(
+        "notes",
+        audience.key,
+        "web",
+        Role.VIEWER,
+        inherited=True,
+        origin_key="lost",
+        view="published",
+    )
+    facts = _extra(lab, audience, row)
+    public = Rule("public", "no_public")
+    assert _check(facts, at, public).status == "unresolved"
+
+    direct = next(g for g in lab.grants if g.principal_key == "arun")
+    external = replace(
+        lab,
+        principals=tuple(
+            replace(p, affiliation="external") if p.key == "arun" else p
+            for p in lab.principals
+        ),
+        grants=(replace(direct, inherited=True, origin_key="lost"),),
+    )
+    verdict = _check(external, at, Rule("staff", "no_external"), subjects=("bea",))
+    assert verdict.status == "unresolved" and verdict.gaps
+
+
+def test_subtree_requires_a_connected_inventory_but_root_rule_stays_local(lab, at):
+    partial = replace(
+        lab,
+        grants=(),
+        items=tuple(
+            replace(i, parent_key="unknown") if i.key == "notes" else i
+            for i in lab.items
+        ),
+    )
+    subtree = Rule("subtree", "lose", "arun")
+    folder = replace(subtree, id="folder", scope="root")
+    result = _check(partial, at, subtree, folder)
+    assert dict(result.outcomes) == {"subtree": "unresolved", "folder": "passed"}
+    assert any(
+        g.reason == "missing_parent" and g.item_key == "notes" for g in result.gaps
+    )
+
+
+def test_ambiguous_permission_holder_cannot_prove_internal_access(lab, at):
+    direct = next(g for g in lab.grants if g.principal_key == "arun")
+    alias = Principal("guest", "user", "Guest", "external", direct.permission_key)
+    ambiguous = replace(lab, principals=(*lab.principals, alias), grants=(direct,))
+    verdict = _check(ambiguous, at, Rule("staff", "no_external"), subjects=())
+    assert verdict.status == "unresolved" and verdict.gaps
+
+
+def test_unknown_directory_identity_cannot_prove_external_group_membership(lab, at):
+    alias = next(p for p in lab.principals if p.key == "sam")
+    same_directory_id = replace(alias, key="other", permission_key="another")
+    people = tuple(
+        replace(p, affiliation="external") if p == alias else p for p in lab.principals
+    )
+    ambiguous = replace(lab, principals=(*people, same_directory_id))
+    verdict = _check(ambiguous, at, Rule("staff", "no_external"), subjects=())
+    assert verdict.status == "unresolved" and verdict.gaps
+
+
+def test_published_domain_uses_the_same_membership_as_content_access(lab, at):
+    person = next(p for p in lab.principals if p.key == "arun")
+    audience = Principal("org", "domain", "Lab", "internal", domain="LAB.INVALID")
+    grant = Grant("records", "org", "org-view", Role.VIEWER, view="published")
+    rule = Rule("remove", "lose", person.key)
+    for domain, expected in (
+        ("lab.invalid", "failed"),
+        ("other.invalid", "passed"),
+        (None, "unresolved"),
+    ):
+        facts = replace(
+            lab, principals=(replace(person, domain=domain), audience), grants=(grant,)
+        )
+        result = _check(facts, at, rule, subjects=(person.key,))
+        assert result.status == expected
+        assert bool(result.gaps) == (domain is None)
+
+
+def test_public_metadata_exposes_a_folder_name_without_personal_content(lab, at):
+    audience = Principal("public", "anyone", "Anyone")
+    metadata = Grant(
+        "records",
+        audience.key,
+        "public-meta",
+        Role.VIEWER,
+        view="metadata",
+        discoverable=True,
+    )
+    facts = replace(lab, principals=(*lab.principals, audience), grants=(metadata,))
+    result = _check(
+        facts, at, Rule("public", "no_public"), Rule("remove", "lose", "sam")
+    )
+    assert dict(result.outcomes) == {"public": "failed", "remove": "passed"}
+    assert result.findings[0].source == metadata
+    assert {finding.item_key for finding in result.findings} == {"records"}
+
+
+@pytest.mark.parametrize("subjects", [(), ("arun",)])
+def test_unreadable_ancestor_cannot_prove_there_is_no_public_exposure(
+    lab, at, subjects
+):
+    facts = replace(
+        lab,
+        grants=(),
+        items=tuple(
+            replace(i, inspected=False) if i.key == "department" else i
+            for i in lab.items
+        ),
+    )
+    verdict = _check(
+        facts, at, Rule("links", "no_public", scope="root"), subjects=subjects
+    )
+    assert verdict.status == "unresolved"
+    assert any(
+        g.item_key == "records" and g.reason == "incomplete_ancestor"
+        for g in verdict.gaps
+    )

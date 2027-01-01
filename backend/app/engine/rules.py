@@ -1,6 +1,6 @@
-from collections import Counter, defaultdict
+from collections import defaultdict
 
-from app.engine.groups import membership_paths
+from app.engine.groups import membership_index, membership_paths
 from app.engine.types import (
     Access,
     Conflict,
@@ -17,6 +17,7 @@ from app.engine.types import (
     RuleResult,
     Snapshot,
     Verdict,
+    scope_gaps,
     scope_keys,
 )
 
@@ -25,46 +26,23 @@ type _Cohort = tuple[dict[PrincipalKey, _Witness], tuple[Gap, ...]]
 
 
 def _cohorts(
-    snapshot: Snapshot, subjects: set[PrincipalKey]
+    snapshot: Snapshot,
+    people: dict[PrincipalKey, Principal],
+    subjects: set[PrincipalKey],
 ) -> dict[PrincipalKey, _Cohort]:
-    people = {p.key: p for p in snapshot.principals}
-    ids = Counter(p.directory_key for p in people.values() if p.directory_key)
-    edges = defaultdict(list)
-    gaps = list(snapshot.gaps)
-    for edge in snapshot.memberships:
-        if edge.status == "blocked":
-            continue
-        member = people.get(edge.member_key)
-        if edge.status == "active" and (
-            not member
-            or member.kind != edge.member_kind
-            or not member.directory_key
-            or ids[member.directory_key] != 1
-        ):
-            gaps.append(Gap("ambiguous_identity", group_key=edge.group_key))
-        else:
-            edges[edge.group_key].append(edge)
-    members = {
-        k: tuple(sorted(set(v), key=lambda e: (e.member_key or "", e.status)))
-        for k, v in edges.items()
-    }
+    members, gaps = membership_index(snapshot, people)
     groups = {}
     for key in sorted(subjects):
         principal = people.get(key)
         if not principal or principal.kind != "group":
             continue
-        users = {}
-        issues = []
-        if not principal.directory_key or ids[principal.directory_key] != 1:
-            issues.append(Gap("unidentified_group", group_key=key))
-        for user in sorted(p.key for p in people.values() if p.kind == "user"):
-            chains, unknown = membership_paths(key, user, members, tuple(gaps))
-            if chains:
-                users[user] = chains[0]
-            issues.extend(unknown)
-        if not users and not issues:
-            issues.append(Gap("empty_group", group_key=key))
-        groups[key] = users, tuple(dict.fromkeys(issues))
+        chains, issues = membership_paths(key, None, members, gaps)
+        reachable = {}
+        for chain in chains:
+            reachable.setdefault(chain[0].member_key, chain)
+        if not issues and not any(people[k].kind == "user" for k in reachable):
+            issues = (Gap("empty_group", group_key=key),)
+        groups[key] = reachable, issues
     return groups
 
 
@@ -80,7 +58,13 @@ def _bounds(rule: Rule) -> tuple[Role, Role]:
 
 def _targets(rule: Rule, groups: dict[PrincipalKey, _Cohort]):
     if rule.subject_key in groups:
-        return groups[rule.subject_key]
+        reachable, issues = groups[rule.subject_key]
+        users = {
+            key: chain
+            for key, chain in reachable.items()
+            if chain[0].member_kind == "user"
+        }
+        return users, issues
     return {rule.subject_key: ()}, ()
 
 
@@ -98,7 +82,9 @@ def find_conflicts(
 ) -> tuple[Conflict, ...]:
     _validate(rules)
     keys = scope_keys(snapshot, root_key)
-    groups = _cohorts(snapshot, {r.subject_key for r in rules if r.subject_key})
+    groups = _cohorts(
+        snapshot, snapshot.identities(), {r.subject_key for r in rules if r.subject_key}
+    )
     constraints = defaultdict(list)
     for rule in rules:
         if rule.subject_key is None:
@@ -140,7 +126,7 @@ def _rank_finding(rule: Rule, row: Access, witness: _Witness) -> Finding | None:
         candidates = tuple(p for p in row.paths if not failed or not p.gaps)
         action = "review_origin_grant" if failed else "inspect_possible_path"
     source = max(
-        candidates,
+        (p for p in candidates if p.grant.view != "metadata"),
         key=lambda p: p.grant.effective_role or Role.MANAGER,
         default=None,
     )
@@ -165,6 +151,7 @@ def _audience(
     grant: Grant,
     people: dict[PrincipalKey, Principal],
     groups: dict[PrincipalKey, _Cohort],
+    conditional: bool,
 ) -> Finding | None:
     owner = people.get(grant.principal_key)
     public = rule.kind == "no_public"
@@ -182,9 +169,7 @@ def _audience(
     person = owner.key
     witness = ()
     gaps = ()
-    if owner.kind in ("user", "group") and (
-        not owner.permission_key or owner.permission_key != grant.permission_key
-    ):
+    if not owner.matches_grant(grant):
         return Finding(
             rule,
             item,
@@ -204,12 +189,7 @@ def _audience(
     elif owner.affiliation == "external":
         reason = "external_grant"
     elif owner.kind == "group":
-        members, gaps = groups[owner.key]
-        reachable = {
-            edge.member_key: path[index:]
-            for path in members.values()
-            for index, edge in enumerate(path)
-        }
+        reachable, gaps = groups[owner.key]
         external = next(
             (k for k in reachable if people[k].affiliation == "external"), None
         )
@@ -225,16 +205,19 @@ def _audience(
             reason = "unknown_group_audience"
         else:
             return None
-    elif owner.affiliation == "unknown":
+    elif owner.affiliation == "unknown" or (
+        owner.kind == "domain" and not owner.domain
+    ):
         reason = "unknown_affiliation"
     else:
         return None
     certain = (
-        not reason.startswith("unknown")
+        not conditional
+        and not reason.startswith("unknown")
         and grant.evidence == "confirmed"
         and not grant.deleted
         and grant.effective_role not in (None, Role.NONE)
-        and grant.view in (None, "published")
+        and grant.view in (None, "published", "metadata")
     )
     if not certain and not gaps:
         gaps = (
@@ -260,6 +243,7 @@ def _alternate(
     grant: Grant,
     people: dict[PrincipalKey, Principal],
     groups: dict[PrincipalKey, _Cohort],
+    conditional: bool,
 ) -> Finding | None:
     owner = people.get(grant.principal_key)
     if not owner:
@@ -290,24 +274,24 @@ def _alternate(
             return None
     elif rule.kind != "lose" or grant.view != "published":
         return None
-    possible = False
+    possible = conditional
     chain = ()
-    if owner.kind == "user" and owner.key != key:
+    identified = owner.matches_grant(grant)
+    possible |= not identified
+    if identified and owner.kind == "user" and owner.key != key:
         return None
     if owner.kind == "group" and not group_cap:
         members, gaps = groups[owner.key]
-        if key not in members and not gaps:
+        if key not in members and not gaps and identified:
             return None
-        possible = key not in members
+        possible |= key not in members
         chain = members.get(key, ())
     if owner.kind == "domain":
         subject = people.get(key)
-        if not subject or not subject.domain or not owner.domain:
-            possible = True
-        elif subject.domain != owner.domain:
+        member = subject.matches_domain(owner) if subject else None
+        if member is False:
             return None
-    if owner.kind in ("group", "user") and owner.permission_key != grant.permission_key:
-        possible = True
+        possible |= member is None
     if grant.deleted or grant.evidence != "confirmed" or not grant.effective_role:
         possible = True
     return Finding(
@@ -319,6 +303,7 @@ def _alternate(
         "review_origin_grant" if group_cap else "review_publication",
         source=grant,
         memberships=chain,
+        gaps=(Gap("uncertain_exposure", item, subject_key=key),) if possible else (),
     )
 
 
@@ -336,26 +321,29 @@ def check_rules(
     *,
     expected_items: tuple[ItemKey, ...] = (),
 ) -> RuleResult:
+    evaluation.require_facts(snapshot)
     _validate(rules)
     if not rules:
         return RuleResult("unevaluated")
     observed = set(scope_keys(snapshot, root_key))
     keys = tuple(sorted(observed.union(expected_items))) or (root_key,)
-    people = {p.key: p for p in snapshot.principals}
+    people = snapshot.identities()
     items = {i.key: i for i in snapshot.items}
     access = {(row.subject_key, row.item_key): row for row in evaluation.access}
     grants = defaultdict(list)
+    possible = set(evaluation.possible_exposures)
     for item, grant in evaluation.exposures:
-        if item in keys and grant.view != "metadata":
+        if item in observed:
             grants[item].append(grant)
     group_keys = {r.subject_key for r in rules if r.subject_key}
     group_keys.update(g.principal_key for rows in grants.values() for g in rows)
-    groups = _cohorts(snapshot, group_keys)
+    groups = _cohorts(snapshot, people, group_keys)
 
     coverage_gaps = defaultdict(list)
     for gap in evaluation.gaps:
         if gap.group_key is None and gap.subject_key is None:
             coverage_gaps[gap.item_key].append(gap)
+    detached = scope_gaps(snapshot, root_key, evaluation)
     findings = []
     outcomes = []
     gaps = []
@@ -364,6 +352,8 @@ def check_rules(
         issues = []
         for item in _items(rule, root_key, keys):
             coverage = (*coverage_gaps[None], *coverage_gaps[item])
+            if item == root_key and rule.scope == "subtree":
+                coverage = tuple(dict.fromkeys((*coverage, *detached)))
             if item not in observed or not items[item].inspected or coverage:
                 problems = coverage or (Gap("incomplete_scope", item),)
                 issues.append(
@@ -393,16 +383,27 @@ def check_rules(
                 )
             if rule.subject_key is None:
                 for grant in grants[item]:
-                    finding = _audience(rule, item, grant, people, groups)
+                    finding = _audience(
+                        rule, item, grant, people, groups, (item, grant) in possible
+                    )
                     if finding:
                         issues.append(finding)
                 continue
 
             if rule.subject_key in groups:
                 for grant in grants[item]:
-                    if grant.principal_key == rule.subject_key:
+                    if (
+                        grant.principal_key == rule.subject_key
+                        and grant.view != "metadata"
+                    ):
                         finding = _alternate(
-                            rule, item, rule.subject_key, grant, people, groups
+                            rule,
+                            item,
+                            rule.subject_key,
+                            grant,
+                            people,
+                            groups,
+                            (item, grant) in possible,
                         )
                         if finding:
                             issues.append(finding)
@@ -430,7 +431,13 @@ def check_rules(
                     for grant in grants[item]:
                         if grant.view == "published":
                             alternate = _alternate(
-                                rule, item, key, grant, people, groups
+                                rule,
+                                item,
+                                key,
+                                grant,
+                                people,
+                                groups,
+                                (item, grant) in possible,
                             )
                             if alternate:
                                 issues.append(alternate)
@@ -444,4 +451,5 @@ def check_rules(
         tuple(dict.fromkeys(gaps)),
         rules,
         root_key,
+        _evidence=evaluation,
     )
